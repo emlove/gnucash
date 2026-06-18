@@ -869,6 +869,9 @@ GncSqlBackend::do_db_operation (E_DB_OPERATION op, const char* table_name,
         case  OP_DB_INSERT:
         stmt = build_insert_statement (table_name, obj_name, pObject, table);
         break;
+        case  OP_DB_BULK_INSERT:
+        stmt = build_bulk_insert_statement (table_name, obj_name, pObject, table);
+        break;
         case OP_DB_UPDATE:
         stmt = build_update_statement (table_name, obj_name, pObject, table);
         break;
@@ -923,6 +926,73 @@ GncSqlBackend::build_insert_statement (const char* table_name,
         sql << col_value.second;
     }
     sql << ")";
+
+    stmt = create_statement_from_sql(sql.str());
+    return stmt;
+}
+
+GncSqlStatementPtr
+GncSqlBackend::build_bulk_insert_statement (const char* table_name,
+                                       QofIdTypeConst obj_name,
+                                       gpointer pObject,
+                                       const EntryVec& table) const noexcept
+{
+    GncSqlStatementPtr stmt;
+    PairVec col_values;
+    std::ostringstream sql;
+
+    g_return_val_if_fail (table_name != nullptr, nullptr);
+    g_return_val_if_fail (obj_name != nullptr, nullptr);
+    g_return_val_if_fail (pObject != nullptr, nullptr);
+    auto cols = StrVec();
+    for (auto item = (GList*)pObject; item; item = g_list_next (item))
+    {
+        PairVec values{get_object_values(obj_name, item->data, table)};
+        for (auto const& col_value : values)
+        {
+            for (auto const& col : cols)
+            {
+                if (col_value.first == col)
+                    goto existing_column;
+            }
+            cols.emplace_back(col_value.first);
+existing_column:
+        }
+    }
+
+    sql << "INSERT INTO " << table_name <<"(";
+    for (auto const& col : cols)
+    {
+        if (col != *cols.begin())
+            sql << ",";
+        sql << col;
+    }
+
+    sql << ") VALUES";
+    for (auto item = pObject; item; item = g_list_next (item))
+    {
+        gpointer row = (gpointer)((GList*)item)->data;
+        g_return_val_if_fail (row != nullptr, nullptr);
+        PairVec values{get_object_values(obj_name, row, table)};
+        if (item != pObject)
+            sql << ",";
+        sql << "(";
+        for (auto const& col : cols)
+        {
+            if (col != *cols.begin())
+                sql << ",";
+            auto pred = [col](const std::pair<std::string, std::string> & item) {
+                return item.first == col;
+            };
+            auto value_pair = std::find_if(values.begin(), values.end(), pred);
+            if (value_pair != values.end()) {
+                sql << (*value_pair).second;
+            } else {
+                sql << "NULL";
+            }
+        }
+        sql << ")";
+    }
 
     stmt = create_statement_from_sql(sql.str());
     return stmt;

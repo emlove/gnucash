@@ -52,6 +52,7 @@ using uint_t = unsigned int;
 typedef enum
 {
     OP_DB_INSERT,
+    OP_DB_BULK_INSERT,
     OP_DB_UPDATE,
     OP_DB_DELETE
 } E_DB_OPERATION;
@@ -253,6 +254,10 @@ private:
     bool write_template_transactions();
     bool write_schedXactions();
     GncSqlStatementPtr build_insert_statement (const char* table_name,
+                                               QofIdTypeConst obj_name,
+                                               gpointer pObject,
+                                               const EntryVec& table) const noexcept;
+    GncSqlStatementPtr build_bulk_insert_statement (const char* table_name,
                                                QofIdTypeConst obj_name,
                                                gpointer pObject,
                                                const EntryVec& table) const noexcept;

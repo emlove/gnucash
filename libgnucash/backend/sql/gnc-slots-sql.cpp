@@ -75,6 +75,12 @@ struct slot_info_t
     std::string parent_path;
 };
 
+struct aggregate_slot_info_t
+{
+    GList* pending_infos;
+    slot_info_t* current_slot_info;
+};
+
 
 static  gpointer get_obj_guid (gpointer pObject);
 static void set_obj_guid (void);
@@ -562,69 +568,60 @@ slot_info_copy (slot_info_t* pInfo, GncGUID* guid)
 }
 
 static void
-save_slot (const char* key, KvpValue* value, slot_info_t & slot_info)
+aggregate_slot_info (const char* key, KvpValue* value, aggregate_slot_info_t* aggregated_info)
 {
     g_return_if_fail (value != NULL);
 
-    // Ignore if we've already run into a failure
-    if (!slot_info.is_ok)
-    {
-        return;
-    }
-    slot_info.pKvpValue = value;
-    slot_info.path = slot_info.parent_path + key;
-    slot_info.value_type = value->get_type ();
+    slot_info_t* slot_info = slot_info_copy(aggregated_info->current_slot_info, NULL);
 
-    switch (slot_info.value_type)
+    slot_info->pKvpValue = value;
+    slot_info->path = slot_info->parent_path + key;
+    slot_info->value_type = value->get_type ();
+
+    switch (slot_info->value_type)
     {
     case KvpValue::Type::FRAME:
     {
         auto pKvpFrame = value->get<KvpFrame*> ();
         auto guid = guid_new ();
-        slot_info_t* pNewInfo = slot_info_copy (&slot_info, guid);
-        KvpValue* oldValue = slot_info.pKvpValue;
-        slot_info.pKvpValue = new KvpValue {guid};
-        slot_info.is_ok = slot_info.be->do_db_operation(OP_DB_INSERT,
-                                                            TABLE_NAME,
-                                                            TABLE_NAME,
-                                                            &slot_info,
-                                                            col_table);
-        g_return_if_fail (slot_info.is_ok);
-        pKvpFrame->for_each_slot_temp (save_slot, *pNewInfo);
-        delete slot_info.pKvpValue;
-        slot_info.pKvpValue = oldValue;
+        slot_info_t* pNewInfo = slot_info_copy (slot_info, guid);
+        KvpValue* oldValue = slot_info->pKvpValue;
+        slot_info->pKvpValue = new KvpValue {guid};
+
+        aggregated_info->pending_infos = g_list_append(aggregated_info->pending_infos, slot_info);
+
+        aggregate_slot_info_t frame_info = { aggregated_info->pending_infos, pNewInfo };
+        aggregate_slot_info_t* frame_info_p = &frame_info;
+        pKvpFrame->for_each_slot_temp (aggregate_slot_info, frame_info_p);
+        delete slot_info->pKvpValue;
+        slot_info->pKvpValue = oldValue;
         delete pNewInfo;
     }
     break;
     case KvpValue::Type::GLIST:
     {
         GncGUID* guid = guid_new ();
-        slot_info_t* pNewInfo = slot_info_copy (&slot_info, guid);
-        KvpValue* oldValue = slot_info.pKvpValue;
-        slot_info.pKvpValue = new KvpValue {guid};  // Transfer ownership!
-        slot_info.is_ok = slot_info.be->do_db_operation(OP_DB_INSERT,
-                                                            TABLE_NAME,
-                                                            TABLE_NAME,
-                                                            &slot_info,
-                                                            col_table);
-        g_return_if_fail (slot_info.is_ok);
+        slot_info_t* pNewInfo = slot_info_copy (slot_info, guid);
+        KvpValue* oldValue = slot_info->pKvpValue;
+        slot_info->pKvpValue = new KvpValue {guid};
+
+        aggregated_info->pending_infos = g_list_append(aggregated_info->pending_infos, slot_info);
+
+        aggregate_slot_info_t list_info = { aggregated_info->pending_infos, pNewInfo };
         for (auto cursor = value->get<GList*> (); cursor; cursor = cursor->next)
         {
             auto val = static_cast<KvpValue*> (cursor->data);
-            save_slot ("", val, *pNewInfo);
+            aggregate_slot_info ("", val, &list_info);
         }
-        delete slot_info.pKvpValue;
-        slot_info.pKvpValue = oldValue;
+
+        delete slot_info->pKvpValue;
+        slot_info->pKvpValue = oldValue;
         delete pNewInfo;
     }
     break;
     default:
     {
-        slot_info.is_ok = slot_info.be->do_db_operation (OP_DB_INSERT,
-                                                             TABLE_NAME,
-                                                             TABLE_NAME,
-                                                             &slot_info,
-                                                             col_table);
+        aggregated_info->pending_infos = g_list_append(aggregated_info->pending_infos, slot_info);
     }
     break;
     }
@@ -650,7 +647,16 @@ gnc_sql_slots_save (GncSqlBackend* sql_be, const GncGUID* guid, gboolean is_infa
 
     slot_info.be = sql_be;
     slot_info.guid = guid;
-    pFrame->for_each_slot_temp (save_slot, slot_info);
+
+    aggregate_slot_info_t aggregated_info = { NULL, &slot_info };
+    aggregate_slot_info_t* aggregated_info_p = &aggregated_info;
+    pFrame->for_each_slot_temp (aggregate_slot_info, aggregated_info_p);
+    slot_info.is_ok = slot_info.be->do_db_operation (OP_DB_BULK_INSERT,
+                                                         TABLE_NAME,
+                                                         TABLE_NAME,
+                                                         aggregated_info.pending_infos,
+                                                         col_table);
+    g_list_free(aggregated_info.pending_infos);
 
     return slot_info.is_ok;
 }
