@@ -257,7 +257,7 @@ private:
                                                QofIdTypeConst obj_name,
                                                gpointer pObject,
                                                const EntryVec& table) const noexcept;
-    GncSqlStatementPtr build_bulk_insert_statement (const char* table_name,
+    std::vector<GncSqlStatementPtr> build_bulk_insert_statements (const char* table_name,
                                                QofIdTypeConst obj_name,
                                                gpointer pObject,
                                                const EntryVec& table) const noexcept;

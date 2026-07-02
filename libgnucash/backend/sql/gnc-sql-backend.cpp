@@ -67,6 +67,7 @@ static QofLogModule log_module = G_LOG_DOMAIN;
 #define MAX_TABLE_NAME_LEN 50
 #define TABLE_COL_NAME "table_name"
 #define VERSION_COL_NAME "table_version"
+#define MAX_BULK_INSERT_ROWS 1000
 
 using StrVec = std::vector<std::string>;
 
@@ -869,15 +870,27 @@ GncSqlBackend::do_db_operation (E_DB_OPERATION op, const char* table_name,
         case  OP_DB_INSERT:
         stmt = build_insert_statement (table_name, obj_name, pObject, table);
         break;
-        case  OP_DB_BULK_INSERT:
-        stmt = build_bulk_insert_statement (table_name, obj_name, pObject, table);
-        break;
         case OP_DB_UPDATE:
         stmt = build_update_statement (table_name, obj_name, pObject, table);
         break;
         case OP_DB_DELETE:
         stmt = build_delete_statement (table_name, obj_name, pObject, table);
         break;
+        case  OP_DB_BULK_INSERT:
+        std::vector<GncSqlStatementPtr> stmts;
+        stmts = build_bulk_insert_statements (table_name, obj_name, pObject, table);
+
+        if (stmts.size() == 0)
+            return false;
+
+        for (auto const& stmt : stmts)
+        {
+            int result = execute_nonselect_statement(stmt);
+            if (result == -1) {
+                return false;
+            }
+        }
+        return true;
     }
     if (stmt == nullptr)
         return false;
@@ -931,19 +944,21 @@ GncSqlBackend::build_insert_statement (const char* table_name,
     return stmt;
 }
 
-GncSqlStatementPtr
-GncSqlBackend::build_bulk_insert_statement (const char* table_name,
+std::vector<GncSqlStatementPtr>
+GncSqlBackend::build_bulk_insert_statements (const char* table_name,
                                        QofIdTypeConst obj_name,
                                        gpointer pObject,
                                        const EntryVec& table) const noexcept
 {
-    GncSqlStatementPtr stmt;
+    std::vector<GncSqlStatementPtr> stmts;
     PairVec col_values;
-    std::ostringstream sql;
 
-    g_return_val_if_fail (table_name != nullptr, nullptr);
-    g_return_val_if_fail (obj_name != nullptr, nullptr);
-    g_return_val_if_fail (pObject != nullptr, nullptr);
+    g_return_val_if_fail (table_name != nullptr, std::vector<GncSqlStatementPtr>());
+    g_return_val_if_fail (obj_name != nullptr, std::vector<GncSqlStatementPtr>());
+    g_return_val_if_fail (pObject != nullptr, std::vector<GncSqlStatementPtr>());
+
+    // Iterate over all rows to ensure all possible columns to insert are
+    // aggregated.
     auto cols = StrVec();
     for (auto item = (GList*)pObject; item; item = g_list_next (item))
     {
@@ -960,42 +975,54 @@ existing_column:
         }
     }
 
-    sql << "INSERT INTO " << table_name <<"(";
-    for (auto const& col : cols)
-    {
-        if (col != *cols.begin())
-            sql << ",";
-        sql << col;
-    }
+    GList* batch_start_row = (GList*)pObject;
 
-    sql << ") VALUES";
-    for (auto item = pObject; item; item = g_list_next (item))
-    {
-        gpointer row = (gpointer)((GList*)item)->data;
-        g_return_val_if_fail (row != nullptr, nullptr);
-        PairVec values{get_object_values(obj_name, row, table)};
-        if (item != pObject)
-            sql << ",";
-        sql << "(";
+    while (batch_start_row) {
+        std::ostringstream sql;
+        sql << "INSERT INTO " << table_name <<"(";
         for (auto const& col : cols)
         {
             if (col != *cols.begin())
                 sql << ",";
-            auto pred = [col](const std::pair<std::string, std::string> & item) {
-                return item.first == col;
-            };
-            auto value_pair = std::find_if(values.begin(), values.end(), pred);
-            if (value_pair != values.end()) {
-                sql << (*value_pair).second;
-            } else {
-                sql << "NULL";
-            }
+            sql << col;
         }
-        sql << ")";
-    }
 
-    stmt = create_statement_from_sql(sql.str());
-    return stmt;
+        sql << ") VALUES";
+        int row_count = 0;
+        for (auto item = batch_start_row; item; item = g_list_next (item))
+        {
+            if (row_count++ > MAX_BULK_INSERT_ROWS) {
+                batch_start_row = item;
+                goto next_batch;
+            }
+            gpointer row = (gpointer)((GList*)item)->data;
+            g_return_val_if_fail (row != nullptr, std::vector<GncSqlStatementPtr>());
+            PairVec values{get_object_values(obj_name, row, table)};
+            if (item != batch_start_row)
+                sql << ",";
+            sql << "(";
+            for (auto const& col : cols)
+            {
+                if (col != *cols.begin())
+                    sql << ",";
+                auto pred = [col](const std::pair<std::string, std::string> & item) {
+                    return item.first == col;
+                };
+                auto value_pair = std::find_if(values.begin(), values.end(), pred);
+                if (value_pair != values.end()) {
+                    sql << (*value_pair).second;
+                } else {
+                    sql << "NULL";
+                }
+            }
+            sql << ")";
+        }
+        batch_start_row = NULL;
+
+next_batch:
+        stmts.emplace_back(create_statement_from_sql(sql.str()));
+    }
+    return stmts;
 }
 
 GncSqlStatementPtr
